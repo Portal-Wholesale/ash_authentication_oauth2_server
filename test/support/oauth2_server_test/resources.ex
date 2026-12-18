@@ -42,12 +42,24 @@ defmodule Oauth2ServerTest.OAuthClient do
     attribute :jwks, :map, public?: true
     attribute :token_endpoint_auth_signing_alg, :string, public?: true
     attribute :last_used_at, :utc_datetime_usec, public?: true
+    attribute :access_token_lifetime, :duration, public?: true, constraints: [signs: :positive]
     create_timestamp :inserted_at
     update_timestamp :updated_at
   end
 
   actions do
     defaults [:read, :destroy]
+
+    update :set_access_token_lifetime do
+      accept [:access_token_lifetime]
+      # Only because ETS pre-checks the identity in a before_action hook.
+      require_atomic? false
+
+      validate compare(:access_token_lifetime,
+                 greater_than_or_equal_to: Duration.new!(minute: 5),
+                 less_than_or_equal_to: Duration.new!(day: 1)
+               )
+    end
 
     create :register do
       accept [
@@ -132,12 +144,32 @@ defmodule Oauth2ServerTest.OAuthAuthorizationCode do
   end
 end
 
+defmodule Oauth2ServerTest.RevocationNotifier do
+  @moduledoc false
+  # Forwards each refresh-token notification to a test process registered
+  # as `:revocation_probe`, when there is one. A test can also make it ask
+  # for each row's previous values, as a PubSub publication with
+  # `previous_values?: true` does.
+  use Ash.Notifier
+
+  @impl true
+  def requires_original_data?(_resource, _action),
+    do: Process.get(:revocation_needs_original_data?, false)
+
+  @impl true
+  def notify(notification) do
+    if pid = Process.whereis(:revocation_probe), do: send(pid, {:notified, notification})
+    :ok
+  end
+end
+
 defmodule Oauth2ServerTest.OAuthRefreshToken do
   @moduledoc false
   use Ash.Resource,
     domain: Oauth2ServerTest.Domain,
     data_layer: Ash.DataLayer.Ets,
-    extensions: [AshAuthentication.Oauth2Server.RefreshTokenResource]
+    extensions: [AshAuthentication.Oauth2Server.RefreshTokenResource],
+    simple_notifiers: [Oauth2ServerTest.RevocationNotifier]
 
   attributes do
     # Writable so the Token core can rotate-with-pre-allocated-id atomically.
@@ -294,7 +326,8 @@ defmodule Oauth2ServerTest.Claims do
       "#{prefix}scope" => context.scope,
       "#{prefix}resource" => context.resource,
       "sub" => "forged",
-      "tenant" => "forged"
+      "tenant" => "forged",
+      "chain_id" => "forged"
     }
   end
 end

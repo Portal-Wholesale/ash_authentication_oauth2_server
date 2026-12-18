@@ -23,6 +23,8 @@ defmodule AshAuthentication.Oauth2Server.FlowTest do
     User
   }
 
+  require Ash.Query
+
   setup do
     # Clear ETS between tests; ETS data layer persists across tests by default.
     for resource <- [OAuthClient, OAuthAuthorizationCode, OAuthRefreshToken, OAuthConsent, User] do
@@ -483,6 +485,94 @@ defmodule AshAuthentication.Oauth2Server.FlowTest do
     end
   end
 
+  describe "access token lifetime per client" do
+    defp set_lifetime(client, lifetime) do
+      client
+      |> Ash.Changeset.for_update(:set_access_token_lifetime, %{access_token_lifetime: lifetime})
+      |> Ash.update()
+    end
+
+    defp code_grant(client, user) do
+      {verifier, challenge} = pkce_pair()
+
+      {:ok, validated} =
+        Authorize.validate_request(
+          Server,
+          authorize_params(client, challenge, "https://chat.example.com/cb")
+        )
+
+      code = Authorize.issue_code!(Server, user, validated)
+
+      Token.exchange_authorization_code(Server, %{
+        "grant_type" => "authorization_code",
+        "code" => code.id,
+        "redirect_uri" => "https://chat.example.com/cb",
+        "code_verifier" => verifier,
+        "client_id" => client.id,
+        "resource" => Server.resource_url()
+      })
+    end
+
+    defp lifetime_of(access_token) do
+      {:ok, claims} = Jwt.verify(Server, access_token)
+      claims["exp"] - claims["iat"]
+    end
+
+    test "a client's own lifetime applies to both grants and to expires_in", %{user: user} do
+      {client, _} = register_client()
+      {:ok, client} = set_lifetime(client, Duration.new!(minute: 10))
+      refute Server.access_token_lifetime() == 600
+
+      assert {:ok, first} = code_grant(client, user)
+      assert first.expires_in == 600
+      assert lifetime_of(first.access_token) == 600
+
+      assert {:ok, second} =
+               Token.exchange_refresh_token(Server, %{
+                 "grant_type" => "refresh_token",
+                 "refresh_token" => first.refresh_token,
+                 "client_id" => client.id,
+                 "resource" => Server.resource_url()
+               })
+
+      assert second.expires_in == 600
+      assert lifetime_of(second.access_token) == 600
+    end
+
+    test "a client without its own lifetime gets the server's", %{user: user} do
+      {client, _} = register_client()
+      assert is_nil(client.access_token_lifetime)
+
+      assert {:ok, response} = code_grant(client, user)
+      assert response.expires_in == Server.access_token_lifetime()
+      assert lifetime_of(response.access_token) == Server.access_token_lifetime()
+    end
+
+    test "the documented validation bounds the lifetime" do
+      {client, _} = register_client()
+
+      for too_short_or_long <- [Duration.new!(second: 30), Duration.new!(week: 1)] do
+        assert {:error, %Ash.Error.Invalid{errors: [%{field: :access_token_lifetime}]}} =
+                 set_lifetime(client, too_short_or_long)
+      end
+
+      assert {:ok, %{access_token_lifetime: %Duration{hour: 2}}} =
+               set_lifetime(client, Duration.new!(hour: 2))
+    end
+
+    test "dynamic client registration cannot set a lifetime" do
+      {:ok, client, body} =
+        Register.register(Server, %{
+          "client_name" => "Greedy Client",
+          "redirect_uris" => ["https://chat.example.com/cb"],
+          "access_token_lifetime" => 31_536_000
+        })
+
+      assert is_nil(client.access_token_lifetime)
+      refute Map.has_key?(body, "access_token_lifetime")
+    end
+  end
+
   describe "authorization_code grant" do
     test "round-trip: validate → issue code → exchange for tokens", %{user: user} do
       {client, _} = register_client()
@@ -748,6 +838,111 @@ defmodule AshAuthentication.Oauth2Server.FlowTest do
 
       assert {:ok, _} = Token.exchange_authorization_code(Server, params)
       assert {:error, :reuse} = Token.exchange_authorization_code(Server, params)
+    end
+  end
+
+  describe "chain_id claim" do
+    @bypass [context: %{private: %{ash_authentication?: true}}]
+
+    defp grant_for(client, user) do
+      {verifier, challenge} = pkce_pair()
+
+      {:ok, validated} =
+        Authorize.validate_request(
+          Server,
+          authorize_params(client, challenge, "https://chat.example.com/cb")
+        )
+
+      code = Authorize.issue_code!(Server, user, validated)
+
+      Token.exchange_authorization_code(Server, %{
+        "grant_type" => "authorization_code",
+        "code" => code.id,
+        "redirect_uri" => "https://chat.example.com/cb",
+        "code_verifier" => verifier,
+        "client_id" => client.id,
+        "resource" => Server.resource_url()
+      })
+    end
+
+    defp refresh_with(client, refresh_token) do
+      Token.exchange_refresh_token(Server, %{
+        "grant_type" => "refresh_token",
+        "refresh_token" => refresh_token,
+        "client_id" => client.id,
+        "resource" => Server.resource_url()
+      })
+    end
+
+    defp chain_id_of(access_token) do
+      {:ok, claims} = Jwt.verify(Server, access_token)
+      claims["chain_id"]
+    end
+
+    # The check the `Oauth2Server` moduledoc gives a resource server.
+    defp chain_live?(chain_id) do
+      OAuthRefreshToken
+      |> Ash.Query.filter(chain_id == ^chain_id and is_nil(revoked_at))
+      |> Ash.exists?(@bypass)
+    end
+
+    test "names the refresh chain, and survives rotation", %{user: user} do
+      {client, _} = register_client()
+
+      assert {:ok, first} = grant_for(client, user)
+      assert [root] = Ash.read!(OAuthRefreshToken, @bypass)
+      assert chain_id_of(first.access_token) == root.chain_id
+      assert root.id == root.chain_id
+
+      assert {:ok, second} = refresh_with(client, first.refresh_token)
+      assert chain_id_of(second.access_token) == root.chain_id
+    end
+
+    test "each grant starts its own chain", %{user: user} do
+      {client, _} = register_client()
+
+      assert {:ok, one} = grant_for(client, user)
+      assert {:ok, two} = grant_for(client, user)
+      assert chain_id_of(one.access_token) != chain_id_of(two.access_token)
+    end
+
+    test "is absent for a client without the refresh_token grant", %{user: user} do
+      {:ok, client, _} =
+        Register.register(Server, %{
+          "client_name" => "No Refresh",
+          "redirect_uris" => ["https://chat.example.com/cb"],
+          "grant_types" => ["authorization_code"]
+        })
+
+      assert {:ok, response} = grant_for(client, user)
+      assert is_nil(response.refresh_token)
+      assert is_nil(chain_id_of(response.access_token))
+    end
+
+    test "lets a resource server see a chain revoked at the revocation endpoint",
+         %{user: user} do
+      {client, _} = register_client()
+      {:ok, one} = grant_for(client, user)
+      {:ok, two} = grant_for(client, user)
+
+      assert chain_live?(chain_id_of(one.access_token))
+
+      assert :ok =
+               Token.revoke(Server, %{"token" => one.refresh_token, "client_id" => client.id})
+
+      refute chain_live?(chain_id_of(one.access_token))
+      # Another grant of the same user and client is unaffected.
+      assert chain_live?(chain_id_of(two.access_token))
+    end
+
+    test "lets a resource server see a chain revoked by reuse detection", %{user: user} do
+      {client, _} = register_client()
+      {:ok, first} = grant_for(client, user)
+      {:ok, second} = refresh_with(client, first.refresh_token)
+
+      assert chain_live?(chain_id_of(second.access_token))
+      assert {:error, :reuse} = refresh_with(client, first.refresh_token)
+      refute chain_live?(chain_id_of(second.access_token))
     end
   end
 
@@ -1058,6 +1253,121 @@ defmodule AshAuthentication.Oauth2Server.FlowTest do
                  "refresh_token" => "any",
                  "client_id" => client.id
                })
+    end
+  end
+
+  describe "revocation notifications" do
+    setup do
+      Process.register(self(), :revocation_probe)
+      :ok
+    end
+
+    defp start_chain(client, user) do
+      {verifier, challenge} = pkce_pair()
+
+      {:ok, validated} =
+        Authorize.validate_request(
+          Server,
+          authorize_params(client, challenge, "https://chat.example.com/cb")
+        )
+
+      code = Authorize.issue_code!(Server, user, validated)
+
+      Token.exchange_authorization_code(Server, %{
+        "grant_type" => "authorization_code",
+        "code" => code.id,
+        "redirect_uri" => "https://chat.example.com/cb",
+        "code_verifier" => verifier,
+        "client_id" => client.id,
+        "resource" => Server.resource_url()
+      })
+    end
+
+    defp rotate(client, refresh_token) do
+      Token.exchange_refresh_token(Server, %{
+        "grant_type" => "refresh_token",
+        "refresh_token" => refresh_token,
+        "client_id" => client.id,
+        "resource" => Server.resource_url()
+      })
+    end
+
+    defp revocations do
+      receive do
+        {:notified, %{action: %{name: :revoke}} = notification} ->
+          [notification | revocations()]
+
+        {:notified, _other} ->
+          revocations()
+      after
+        0 -> []
+      end
+    end
+
+    defp reason(notification),
+      do: notification.changeset.context[:oauth2_server][:revocation_reason]
+
+    test "the revocation endpoint notifies once per revoked row, with its reason",
+         %{user: user} do
+      {client, _} = register_client()
+      {:ok, first} = start_chain(client, user)
+      {:ok, second} = rotate(client, first.refresh_token)
+      _ = revocations()
+
+      assert :ok =
+               Token.revoke(Server, %{"token" => second.refresh_token, "client_id" => client.id})
+
+      notifications = revocations()
+      assert length(notifications) == 2
+      assert Enum.all?(notifications, &(reason(&1) == :revoke_endpoint))
+
+      assert [{user_id, client_id}] =
+               notifications |> Enum.map(&{&1.data.user_id, &1.data.client_id}) |> Enum.uniq()
+
+      assert user_id == user.id
+      assert client_id == client.id
+      assert [_chain_id] = notifications |> Enum.map(& &1.data.chain_id) |> Enum.uniq()
+      assert Enum.all?(notifications, &(not is_nil(&1.data.revoked_at)))
+    end
+
+    test "reuse detection notifies with its reason", %{user: user} do
+      {client, _} = register_client()
+      {:ok, first} = start_chain(client, user)
+      {:ok, _second} = rotate(client, first.refresh_token)
+      _ = revocations()
+
+      assert {:error, :reuse} = rotate(client, first.refresh_token)
+
+      notifications = revocations()
+      assert length(notifications) == 2
+      assert Enum.all?(notifications, &(reason(&1) == :reuse_detected))
+    end
+
+    test "revoking an already revoked chain notifies nothing", %{user: user} do
+      {client, _} = register_client()
+      {:ok, first} = start_chain(client, user)
+      params = %{"token" => first.refresh_token, "client_id" => client.id}
+
+      assert :ok = Token.revoke(Server, params)
+      assert [_] = revocations()
+
+      assert :ok = Token.revoke(Server, params)
+      assert [] = revocations()
+    end
+
+    test "a notifier that needs previous values still gets the chain revoked",
+         %{user: user} do
+      Process.put(:revocation_needs_original_data?, true)
+      {client, _} = register_client()
+      {:ok, first} = start_chain(client, user)
+      {:ok, second} = rotate(client, first.refresh_token)
+      _ = revocations()
+
+      assert :ok =
+               Token.revoke(Server, %{"token" => second.refresh_token, "client_id" => client.id})
+
+      assert [_, _] = revocations()
+      assert {:error, :revoked} = rotate(client, second.refresh_token)
     end
   end
 end

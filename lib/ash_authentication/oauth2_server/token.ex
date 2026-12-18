@@ -86,6 +86,8 @@ defmodule AshAuthentication.Oauth2Server.Token do
          :ok <- check_redirect_match(params, code),
          :ok <- check_resource_match(server, params, code, secret_context),
          {:ok, code} <- consume_code(code, opts),
+         chain_id = new_chain_id(client),
+         ttl = access_token_lifetime(server, client),
          {:ok, access_token, _claims} <-
            Jwt.mint(server,
              # The claim carries the identifier the client authenticates
@@ -95,16 +97,18 @@ defmodule AshAuthentication.Oauth2Server.Token do
              scope: code.scope,
              audience: code.resource_uri,
              tenant: tenant,
+             chain_id: chain_id,
+             ttl: ttl,
              claims: custom_claims(server, code, presented_client_id, code.scope, tenant)
            ),
-         {:ok, refresh_token} <- maybe_issue_refresh_token(server, client, code, opts) do
+         {:ok, refresh_token} <- maybe_issue_refresh_token(server, chain_id, client, code, opts) do
       touch_client(client, opts)
 
       {:ok,
        %{
          access_token: access_token,
          token_type: "Bearer",
-         expires_in: server.access_token_lifetime(),
+         expires_in: ttl,
          refresh_token: refresh_token,
          scope: code.scope
        }}
@@ -179,12 +183,18 @@ defmodule AshAuthentication.Oauth2Server.Token do
   defp client_grant_types(%{grant_types: [_ | _] = grant_types}), do: grant_types
   defp client_grant_types(_client), do: ["authorization_code"]
 
-  # A client that cannot use the refresh_token grant gets no refresh token.
-  defp maybe_issue_refresh_token(server, client, code, opts) do
-    if "refresh_token" in client_grant_types(client),
-      do: issue_refresh_token(server, client.id, code, opts),
-      else: {:ok, nil}
+  # The id of the refresh chain this grant starts, allocated before the
+  # access token is minted so the token can carry it as `chain_id`. A client
+  # that cannot use the refresh_token grant starts no chain, and its
+  # access token carries no `chain_id`.
+  defp new_chain_id(client) do
+    if "refresh_token" in client_grant_types(client), do: Ash.UUIDv7.generate()
   end
+
+  defp maybe_issue_refresh_token(_server, nil, _client, _code, _opts), do: {:ok, nil}
+
+  defp maybe_issue_refresh_token(server, chain_id, client, code, opts),
+    do: issue_refresh_token(server, chain_id, client.id, code, opts)
 
   # A request that fails any check leaves the code unconsumed, so a client
   # that sent a bad verifier or resource can retry with the same code.
@@ -264,7 +274,8 @@ defmodule AshAuthentication.Oauth2Server.Token do
   Exchange a refresh token for a new access + refresh pair. Implements
   rotation + reuse detection (OAuth 2.1 §4.3.1): a second use of an
   already-rotated refresh token returns `{:error, :reuse}` and revokes the
-  descendant chain.
+  descendant chain. If that revocation fails, it returns
+  `{:error, :server_error}` instead, because the chain is still usable.
 
   The rotation is atomic at the data-layer level — every "is this
   refresh usable" check lives in the `:rotate` action's filter, so
@@ -286,11 +297,12 @@ defmodule AshAuthentication.Oauth2Server.Token do
          :ok <- ClientAssertion.authenticate(server, client, presented_client_id, params, opts),
          :ok <- check_grant_type(client, "refresh_token") do
       raw = params["refresh_token"]
-      do_exchange_refresh_token(server, params, raw, presented_client_id, client.id, opts)
+      do_exchange_refresh_token(server, params, raw, presented_client_id, client, opts)
     end
   end
 
-  defp do_exchange_refresh_token(server, params, raw, presented_client_id, client_id, opts) do
+  defp do_exchange_refresh_token(server, params, raw, presented_client_id, client, opts) do
+    client_id = client.id
     hash = hash_refresh(raw)
     resource = Map.get(params, "resource")
     resource_urls = resource_urls(server, secret_context(Keyword.get(opts, :tenant)))
@@ -304,16 +316,18 @@ defmodule AshAuthentication.Oauth2Server.Token do
     with {:ok, scope} <-
            requested_scope(server, hash, params, client_id, resource_urls, resource, opts) do
       new_refresh = {new_id, new_hash, new_raw}
+      ttl = access_token_lifetime(server, client)
 
       case atomic_rotate(server, hash, client_id, resource, resource_urls, new_id, opts) do
         {:ok, old_row} ->
-          complete_rotation(server, old_row, scope, presented_client_id, new_refresh, opts)
+          complete_rotation(server, old_row, scope, presented_client_id, ttl, new_refresh, opts)
 
         :no_match ->
           case disambiguate_failure(server, hash, client_id, resource_urls, resource, opts) do
             :reuse ->
-              revoke_chain_by_hash(server, hash, opts)
-              {:error, :reuse}
+              # If the chain could not be revoked, its newest refresh token
+              # still works, so report a server error rather than `:reuse`.
+              with :ok <- revoke_chain_by_hash(server, hash, opts), do: {:error, :reuse}
 
             other ->
               {:error, other}
@@ -378,7 +392,7 @@ defmodule AshAuthentication.Oauth2Server.Token do
   # OAuth 2.1 §4.3.1: an omitted scope means the scope of the grant. The
   # access token gets the requested scope, and the new refresh token keeps
   # the scope of the grant (RFC 6749 §6).
-  defp complete_rotation(server, old_row, scope, presented_client_id, new_refresh, opts) do
+  defp complete_rotation(server, old_row, scope, presented_client_id, ttl, new_refresh, opts) do
     {new_id, new_hash, new_raw} = new_refresh
     opts = recover_grant_tenant(opts, server.refresh_token_resource(), old_row)
     tenant = Keyword.get(opts, :tenant)
@@ -412,6 +426,8 @@ defmodule AshAuthentication.Oauth2Server.Token do
              scope: access_scope,
              audience: old_row.resource_uri,
              tenant: tenant,
+             chain_id: old_row.chain_id,
+             ttl: ttl,
              claims: custom_claims(server, old_row, presented_client_id, access_scope, tenant)
            ) do
       touch_client_by_id(server, old_row.client_id, opts)
@@ -420,7 +436,7 @@ defmodule AshAuthentication.Oauth2Server.Token do
        %{
          access_token: access_token,
          token_type: "Bearer",
-         expires_in: server.access_token_lifetime(),
+         expires_in: ttl,
          refresh_token: new_raw,
          scope: access_scope
        }}
@@ -482,7 +498,8 @@ defmodule AshAuthentication.Oauth2Server.Token do
   Only refresh tokens are revocable here: access tokens are stateless JWTs.
   When a refresh token is revoked, the entire descendant chain (rotated-to
   successors) is also revoked, so a refresh that has been rotated through
-  cannot resurrect the session.
+  cannot resurrect the session. See "Reacting to revocation" in
+  `AshAuthentication.Oauth2Server` for the notifications it sends.
 
   The `params` map mirrors what RFC 7009 §2.1 sends to the endpoint:
 
@@ -518,10 +535,17 @@ defmodule AshAuthentication.Oauth2Server.Token do
       |> Ash.Query.filter(token_hash == ^hash_refresh(token))
       |> Ash.read_one(ash_opts(opts))
       |> case do
-        {:ok, %{client_id: ^client_id} = row} -> revoke_chain_by_id(server, row.chain_id, opts)
-        {:ok, nil} -> revoke_access_token(server, token)
-        {:ok, _row} -> {:error, :client_mismatch}
-        {:error, _} -> {:error, :server_error}
+        {:ok, %{client_id: ^client_id} = row} ->
+          revoke_chain_by_id(server, row.chain_id, :revoke_endpoint, opts)
+
+        {:ok, nil} ->
+          revoke_access_token(server, token)
+
+        {:ok, _row} ->
+          {:error, :client_mismatch}
+
+        {:error, _} ->
+          {:error, :server_error}
       end
     end
   end
@@ -565,25 +589,41 @@ defmodule AshAuthentication.Oauth2Server.Token do
   defp revoke_chain_by_hash(server, hash, opts) do
     case find_refresh(server, hash, opts) do
       {:ok, row} ->
-        revoke_chain_by_id(server, row.chain_id, opts)
+        revoke_chain_by_id(server, row.chain_id, :reuse_detected, opts)
 
       _ ->
-        Logger.warning(
+        Logger.error(
           "Oauth2Server: refresh-token reuse detected but couldn't load row for chain revocation"
         )
 
-        :ok
+        {:error, :server_error}
     end
   end
 
+  # Revoking a chain sends the refresh-token resource's notifications, one
+  # for each revoked row, once the update commits. The changeset context
+  # says why the chain was revoked, under `oauth2_server.revocation_reason`:
+  # `:revoke_endpoint` or `:reuse_detected`.
+  #
   # One UPDATE per pass, repeated until a pass revokes nothing. A pass that
   # waits on a token a concurrent rotation holds revokes it once the rotation
   # commits, but cannot see the child the rotation inserted; the next pass
   # does. A revoked row never matches again, so the loop ends.
-  defp revoke_chain_by_id(server, chain_id, opts) do
+  defp revoke_chain_by_id(server, chain_id, reason, opts) do
+    context = Map.put(@ash_context, :oauth2_server, %{revocation_reason: reason})
+
+    # Notifiers can make the `:revoke` action non-atomic, for example when one
+    # needs each row's previous values. `:stream` then revokes row by row.
     bulk_opts =
-      [return_records?: true, return_errors?: true, notify?: false]
+      [
+        return_records?: true,
+        return_errors?: true,
+        notify?: true,
+        strategy: [:atomic, :stream],
+        allow_stream_with: :full_read
+      ]
       |> Keyword.merge(ash_opts(opts))
+      |> Keyword.put(:context, context)
 
     server.refresh_token_resource()
     |> Ash.Query.filter(chain_id == ^chain_id and is_nil(revoked_at))
@@ -593,10 +633,10 @@ defmodule AshAuthentication.Oauth2Server.Token do
         :ok
 
       %Ash.BulkResult{status: :success} ->
-        revoke_chain_by_id(server, chain_id, opts)
+        revoke_chain_by_id(server, chain_id, reason, opts)
 
       %Ash.BulkResult{status: status, errors: errors} ->
-        Logger.warning(
+        Logger.error(
           "Oauth2Server: chain revocation for chain_id=#{inspect(chain_id)} " <>
             "ended with status #{inspect(status)}: #{inspect(errors)}"
         )
@@ -607,18 +647,17 @@ defmodule AshAuthentication.Oauth2Server.Token do
 
   # ── refresh issuance helpers ───────────────────────────────────────────────
 
-  defp issue_refresh_token(server, client_id, code, opts) do
+  defp issue_refresh_token(server, chain_id, client_id, code, opts) do
     {raw, hash} = generate_refresh()
     expires_at = DateTime.add(DateTime.utc_now(), server.refresh_token_lifetime(), :second)
-    id = Ash.UUIDv7.generate()
 
     server.refresh_token_resource()
     |> Ash.Changeset.for_create(:issue, %{
-      id: id,
+      id: chain_id,
       # Root of a fresh chain — chain_id points at this row's own id so
       # every later rotation in the chain shares the same chain_id and
       # reuse-detection can revoke the whole chain in one UPDATE.
-      chain_id: id,
+      chain_id: chain_id,
       token_hash: hash,
       client_id: client_id,
       user_id: code.user_id,
@@ -661,6 +700,23 @@ defmodule AshAuthentication.Oauth2Server.Token do
 
   defp hash_refresh(raw),
     do: :crypto.hash(:sha256, raw) |> Base.encode16(case: :lower)
+
+  # ── access token lifetime ─────────────────────────────────────────────────
+
+  # A client's own `access_token_lifetime` (a `Duration`), when its resource
+  # has that attribute and the row sets it, overrides the server's.
+  # Registration never sets it, so DCR and CIMD clients get the server's
+  # lifetime. Months and years are counted from now.
+  defp access_token_lifetime(server, %{access_token_lifetime: %Duration{} = lifetime}) do
+    now = DateTime.utc_now()
+
+    case DateTime.diff(DateTime.shift(now, lifetime), now) do
+      seconds when seconds > 0 -> seconds
+      _ -> server.access_token_lifetime()
+    end
+  end
+
+  defp access_token_lifetime(server, _client), do: server.access_token_lifetime()
 
   # ── client touch (best-effort) ────────────────────────────────────────────
 

@@ -38,7 +38,7 @@ defmodule AshAuthentication.Oauth2Server do
   |---|---|---|
   | `:scopes` | `[]` | Scope catalogue advertised in metadata and accepted at `/authorize`. Can be a static list (`["read", "write"]`), a 0-arity function (`fn -> [...] end`), or an MFA tuple (`{Module, :function, [args]}`) — use the function/MFA forms for dynamically-computed catalogues. The library default is empty, which combined with `:enforce_scopes?` (also default) means *no scope works out of the box* — the installer scaffolds a placeholder you're meant to replace. |
   | `:enforce_scopes?` | `true` | When `true`, requested scopes at `/authorize` MUST be a subset of `:scopes`. Set to `false` only if you have a dynamic / runtime-generated scope catalogue and intend to validate downstream. |
-  | `:access_token_lifetime` | `{1, :hour}` | `{integer, unit}` where unit is `:second`, `:minute`, `:hour`, or `:day` |
+  | `:access_token_lifetime` | `{1, :hour}` | `{integer, unit}` where unit is `:second`, `:minute`, `:hour`, or `:day`. A client can override it, see "Access token lifetime per client" below. |
   | `:refresh_token_lifetime` | `{30, :days}` | |
   | `:authorization_code_lifetime` | `{10, :minutes}` | |
   | `:clock_skew_seconds` | `30` | Tolerance applied to `exp` and `nbf` JWT claim checks. Allows for small clock differences between the AS and resource server. RFC 7519 §4.1.4 — "MAY provide for some small leeway, usually no more than a few minutes." |
@@ -76,6 +76,39 @@ defmodule AshAuthentication.Oauth2Server do
   # in MyApp.Oauth2Claims
   def claims(%{grant: grant}), do: %{"org" => grant.org_id}
   ```
+
+  ## Access token lifetime per client
+
+  To give one client a different access token lifetime, add an optional
+  `access_token_lifetime` attribute to your client resource and set it on
+  that client's row:
+
+  ```elixir
+  attribute :access_token_lifetime, :duration, constraints: [signs: :positive]
+  ```
+
+  Don't let a client choose its own lifetime. Either keep the attribute out
+  of every action a client can reach, or validate a minimum and a maximum in
+  each action that accepts it:
+
+  ```elixir
+  update :set_access_token_lifetime do
+    accept [:access_token_lifetime]
+
+    validate compare(:access_token_lifetime,
+               greater_than_or_equal_to: Duration.new!(minute: 5),
+               less_than_or_equal_to: Duration.new!(day: 1)
+             )
+  end
+  ```
+
+  The token endpoint uses it, for both grants and in `expires_in`, when it
+  is longer than zero. Otherwise it uses the server's
+  `:access_token_lifetime`. A lifetime in months or years is counted from
+  the moment the token is issued. Dynamic client registration and Client ID
+  Metadata Documents never set it. A first-party client that refreshes
+  reliably can get a short lifetime, while third-party clients keep the
+  server's.
 
   ## Protected resources
 
@@ -143,6 +176,43 @@ defmodule AshAuthentication.Oauth2Server do
   `/.well-known/oauth-protected-resource` followed by the path of the
   resource identifier, for example `/.well-known/oauth-protected-resource/mcp`.
 
+  ## Revocation and access tokens
+
+  Access tokens are stateless JWTs, so revoking a grant (RFC 7009, or
+  refresh-token reuse detection) cannot recall an access token that was
+  already issued: it stays valid until `exp`. To let a resource server
+  reject them sooner, every access token issued from a refresh-token chain
+  carries that chain's id in a `chain_id` claim. A client without the
+  `refresh_token` grant starts no chain, and its tokens carry no `chain_id`.
+
+  The claim names one client's grant. It isn't called `sid`, because
+  OpenID Connect uses `sid` for a login session that can span clients, for
+  example in back-channel logout.
+
+  Revocation sets `revoked_at` on every row of the chain, so a resource
+  server can treat a token as revoked when its chain has no unrevoked row.
+  A token without `chain_id` has no chain to check:
+
+  ```elixir
+  def chain_live?(%{"chain_id" => chain_id} = claims) do
+    MyApp.Accounts.OAuthRefreshToken
+    |> Ash.Query.filter(chain_id == ^chain_id and is_nil(revoked_at))
+    |> Ash.exists?(
+      tenant: claims["tenant"],
+      context: %{private: %{ash_authentication?: true}}
+    )
+  end
+
+  def chain_live?(_claims), do: true
+  ```
+
+  Revoked rows are expunged after the refresh-token resource's
+  `revoked_grace`, and the query then finds no row either. Expired rows are
+  expunged too, so this check needs refresh tokens to outlive access tokens,
+  as they do with the default lifetimes. The check costs a read, so a
+  resource server might run it on each request, cache it briefly, or run it
+  only for long-lived connections.
+
   ## Dynamic client registration
 
   RFC 7591's `POST /oauth/register` endpoint is **off by default** —
@@ -161,6 +231,44 @@ defmodule AshAuthentication.Oauth2Server do
   `:initial_access_token` (RFC 7591 §3) and requiring the matching
   `Authorization: Bearer …` header — useful when DCR exists for known
   infrastructure rather than arbitrary internet clients.
+
+  ## Reacting to revocation
+
+  A refresh-token chain is revoked at the revocation endpoint (RFC 7009) or
+  when a rotated refresh token is presented again (reuse detection, OAuth
+  2.1 §4.3.1). Either way the `:revoke` action of the refresh-token resource
+  runs as a bulk update, and Ash sends the resource's notifications once
+  it commits: one notification for each revoked row, so several for one
+  chain, each carrying the same `chain_id`. The changeset context says why
+  the chain was revoked, under `oauth2_server.revocation_reason`:
+  `:revoke_endpoint` or `:reuse_detected`.
+
+  A notifier can then end the sessions that the chain's access tokens
+  opened, or record the revocation:
+
+  ```elixir
+  defmodule MyApp.Accounts.OAuthRefreshToken.Revoked do
+    use Ash.Notifier
+
+    @impl true
+    def notify(%Ash.Notifier.Notification{action: %{name: :revoke}} = notification) do
+      row = notification.data
+      reason = notification.changeset.context[:oauth2_server][:revocation_reason]
+      MyApp.Sessions.end_chain(row.user_id, row.client_id, row.chain_id, reason)
+    end
+
+    def notify(_notification), do: :ok
+  end
+  ```
+
+  Add it to the refresh-token resource with
+  `simple_notifiers: [MyApp.Accounts.OAuthRefreshToken.Revoked]`, or use any
+  other notifier, such as `Ash.Notifier.PubSub`.
+
+  Notifiers run in the request that revoked the chain, after the update has
+  committed, so keep `notify/1` quick and make sure it can't raise: an
+  exception there fails the request even though the chain is revoked. Hand
+  slow work to PubSub or a job queue.
 
   ## Rate limiting
 

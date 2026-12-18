@@ -97,6 +97,57 @@ defmodule AshAuthentication.Oauth2Server.CustomClaimsTest do
     refute Map.has_key?(claims, "tenant")
   end
 
+  test "the hook cannot set the chain_id of either grant", ctx do
+    [row] = Ash.read!(OAuthRefreshToken, authorize?: false)
+    chain_id = to_string(row.chain_id)
+
+    assert {:ok, %{"chain_id" => ^chain_id}} = Jwt.verify(Server, ctx.tokens.access_token)
+
+    assert {:ok, %{access_token: access}} =
+             Token.exchange_refresh_token(Server, %{
+               "grant_type" => "refresh_token",
+               "refresh_token" => ctx.tokens.refresh_token,
+               "client_id" => ctx.client.id
+             })
+
+    assert {:ok, %{"chain_id" => ^chain_id}} = Jwt.verify(Server, access)
+  end
+
+  test "the hook cannot add a chain_id for a client without the refresh grant", ctx do
+    {:ok, client, _body} =
+      Register.register(Server, %{
+        "client_name" => "No refresh",
+        "redirect_uris" => [@redirect_uri],
+        "grant_types" => ["authorization_code"]
+      })
+
+    verifier = Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false)
+
+    {:ok, validated} =
+      Authorize.validate_request(Server, %{
+        "response_type" => "code",
+        "client_id" => client.id,
+        "redirect_uri" => @redirect_uri,
+        "code_challenge" => PKCE.challenge(verifier),
+        "code_challenge_method" => "S256",
+        "scope" => "mcp"
+      })
+
+    code = Authorize.issue_code!(Server, ctx.user, validated)
+
+    assert {:ok, %{access_token: access, refresh_token: nil}} =
+             Token.exchange_authorization_code(Server, %{
+               "grant_type" => "authorization_code",
+               "code" => code.id,
+               "redirect_uri" => @redirect_uri,
+               "code_verifier" => verifier,
+               "client_id" => client.id
+             })
+
+    assert {:ok, claims} = Jwt.verify(Server, access)
+    refute Map.has_key?(claims, "chain_id")
+  end
+
   test "a server without the option adds no claims" do
     assert Oauth2Server.__resolve_claims__!(nil, %{}) == %{}
     assert Oauth2Server.__resolve_claims__!(fn _ -> %{"a" => 1} end, %{}) == %{"a" => 1}
