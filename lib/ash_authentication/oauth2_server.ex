@@ -66,8 +66,8 @@ defmodule AshAuthentication.Oauth2Server do
     * `:tenant` — the Ash tenant of the request, or `nil`
 
   It returns a map with string keys. The claims this server sets (`iss`,
-  `sub`, `aud`, `client_id`, `scope`, `iat`, `nbf`, `exp`, `jti` and
-  `tenant`) cannot be overridden: a returned value for one of them is
+  `sub`, `aud`, `client_id`, `scope`, `iat`, `nbf`, `exp`, `jti`, `tenant`
+  and `chain_id`) cannot be overridden: a returned value for one of them is
   ignored.
 
   ```elixir
